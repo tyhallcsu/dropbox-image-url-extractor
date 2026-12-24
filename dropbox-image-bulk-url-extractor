@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Bulk Export Dropbox Image URLs (2024)
-// @version      3.1.2
+// @version      3.2.0
 // @description  Extracts image URLs from a Dropbox page and copies them to the clipboard when a button is clicked.
 // @author       sharmanhall
 // @supportURL   https://github.com/tyhallcsu/dropbox-image-url-extractor/issues/new
@@ -37,75 +37,188 @@
 
 (function() {
     'use strict';
- 
-    const SECONDS_TO_WAIT_FOR_SCROLL = 1; // adjust as needed
-    //const DOWNLOAD_URL_REPLACEMENT = '?dl=1';
-    const DOWNLOAD_URL_REPLACEMENT = '?raw=1';
- 
-    // DELETED: MODIFIED BELOW || function to get all image link elements
-    //function getImageLinks() {
-    //    const imageLinks = document.querySelectorAll('a.dig-Link.sl-link--file[href*="dl=0"]');
-    //    return Array.from(imageLinks).map(link => link.getAttribute('href').replace(/\?dl=0$/, DOWNLOAD_URL_REPLACEMENT));
-    //}
 
-    function getImageLinks() {
-    // Update the selector to match the Dropbox page structure
-    const imageLinks = document.querySelectorAll('a.dig-Link._sl-file-name_1iaob_86.dig-Link--primary[href*="dl=0"]');
-    return Array.from(imageLinks).map(link => link.getAttribute('href').replace(/\?dl=0$/, DOWNLOAD_URL_REPLACEMENT));
-    }
- 
-    // function to scroll to the bottom of the page and wait for new images to load
-    async function waitForImagesToLoad() {
-        window.scrollTo(0, document.body.scrollHeight);
-        await new Promise(resolve => setTimeout(resolve, SECONDS_TO_WAIT_FOR_SCROLL * 5000));
-    }
- 
-    // create an array to hold the image URLs
-    let imageUrls = [];
- 
-    // add a button to the page that will copy the image URLs to the clipboard when clicked
-    const copyButton = document.createElement('button');
-    copyButton.classList.add('dig-Button', 'dig-Button--primary', 'dig-Button--standard', 'copy-urls-button');
-    copyButton.textContent = 'Copy all URLs';
-    copyButton.style.position = 'fixed';
-    copyButton.style.bottom = '20px';
-    copyButton.style.right = '20px';
-    copyButton.style.zIndex = '9999';
-    document.body.appendChild(copyButton);
- 
-    // add a click event listener to the button
-    copyButton.addEventListener('click', async function() {
-        let finished = false;
-        let numUrls = 0;
-        while (!finished) {
-            // scroll to the bottom of the page and wait for new images to load
-            await waitForImagesToLoad();
- 
-            // get the newly loaded image URLs
-            const newImageUrls = getImageLinks().filter(url => !imageUrls.includes(url));
-            imageUrls.push(...newImageUrls);
- 
-            // check if all images have been loaded
-            finished = newImageUrls.length === 0;
- 
-            numUrls += newImageUrls.length;
+    const SCROLL_WAIT_MS = 2000;   // pause after each scroll so lazy content can load
+    const MAX_IDLE_ROUNDS = 2;     // stop after this many scrolls that find nothing new
+    const MAX_ROUNDS = 200;        // hard stop for very large folders
+    const INITIAL_WAIT_MS = 15000; // how long to wait for the first links to appear
+    const BUTTON_CLASS = 'copy-urls-button';
+    const NOT_FOUND_MESSAGE =
+        'No links found. Sign out of Dropbox and open a public share link ' +
+        '(a /sh/ or /scl/fo/ folder URL), then wait for the files to load and try again.';
+
+    // Several selectors, most specific first. Dropbox generates hashed class names
+    // (e.g. _sl-file-name_1iaob_86), so none of these is guaranteed to last.
+    const LINK_SELECTORS = [
+        'a.dig-Link._sl-file-name_1iaob_86.dig-Link--primary[href*="dl=0"]',
+        'a.dig-Link.sl-link--file[href*="dl=0"]',
+        'a.dig-Card-Link[href]',
+        'a[href*="/scl/fi/"]',
+        'a[href*="/s/"][href*="dl=0"]'
+    ];
+
+    // Turn a share link into a direct (raw) link. Handles ?dl=0 as well as &dl=0
+    // (newer links carry rlkey/st params before dl).
+    function toRawUrl(href, base) {
+        let url;
+        try {
+            url = new URL(href, base || 'https://www.dropbox.com/');
+        } catch (e) {
+            return null;
         }
- 
-        // join the image URLs into a string separated by newlines
-        const imageUrlString = imageUrls.join('\n');
- 
-        // copy the image URL string to the clipboard
-        GM_setClipboard(imageUrlString, 'text');
- 
-        // disable the button and change the text to indicate that the URLs have been copied
-        copyButton.disabled = true;
-        copyButton.textContent = `${numUrls} URL(s) copied to clipboard`;
- 
-        // enable the button again after 3 seconds
+        if (!/(^|\.)dropbox\.com$/.test(url.hostname)) return null;
+        url.searchParams.delete('dl');
+        url.searchParams.set('raw', '1');
+        return url.toString();
+    }
+
+    function isFileLink(href) {
+        // Skip sub-folder links (/scl/fo/ and /sh/ folder roots) and navigation links.
+        return /\/(scl\/fi|s)\//.test(href);
+    }
+
+    // Collect de-duplicated raw URLs from a document, trying each selector in turn.
+    function getImageLinks(doc) {
+        doc = doc || document;
+        const seen = new Set();
+        const out = [];
+        for (const sel of LINK_SELECTORS) {
+            for (const a of doc.querySelectorAll(sel)) {
+                const href = a.getAttribute('href');
+                if (!href || !isFileLink(href)) continue;
+                const raw = toRawUrl(href, doc.baseURI);
+                if (raw && !seen.has(raw)) {
+                    seen.add(raw);
+                    out.push(raw);
+                }
+            }
+            if (out.length) break; // first selector that matches wins
+        }
+        return out;
+    }
+
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    // Wait for late-rendered content (Dropbox is a SPA and renders after idle).
+    async function waitForLinks(timeoutMs) {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            if (getImageLinks().length) return true;
+            await sleep(500);
+        }
+        return getImageLinks().length > 0;
+    }
+
+    async function collectAll() {
+        const urls = new Set();
+        await waitForLinks(INITIAL_WAIT_MS);
+        let idle = 0;
+        for (let i = 0; i < MAX_ROUNDS && idle < MAX_IDLE_ROUNDS; i++) {
+            const before = urls.size;
+            getImageLinks().forEach(u => urls.add(u));
+            idle = urls.size === before ? idle + 1 : 0;
+            window.scrollTo(0, document.body.scrollHeight);
+            await sleep(SCROLL_WAIT_MS);
+        }
+        getImageLinks().forEach(u => urls.add(u));
+        return Array.from(urls);
+    }
+
+    async function copyText(text) {
+        if (typeof GM_setClipboard === 'function') {
+            try {
+                GM_setClipboard(text, 'text');
+                return true;
+            } catch (e) { /* fall through */ }
+        }
+        try {
+            await navigator.clipboard.writeText(text);
+            return true;
+        } catch (e) { /* fall through */ }
+        try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand('copy');
+            ta.remove();
+            return ok;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // Last resort: show the links in a textarea so the user can copy them by hand.
+    function showTextarea(text) {
+        let ta = document.querySelector('textarea.copy-urls-output');
+        if (!ta) {
+            ta = document.createElement('textarea');
+            ta.className = 'copy-urls-output';
+            ta.style.cssText = 'position:fixed;bottom:70px;right:20px;width:420px;height:200px;z-index:9999;';
+            document.body.appendChild(ta);
+        }
+        ta.value = text;
+        ta.focus();
+        ta.select();
+    }
+
+    function resetLater(button, delayMs) {
         setTimeout(function() {
-            imageUrls = [];
-            copyButton.disabled = false;
-            copyButton.textContent = 'Copy all URLs';
-        }, 3000);
-    });
+            button.disabled = false;
+            button.textContent = 'Copy all URLs';
+        }, delayMs);
+    }
+
+    async function onClick(button) {
+        button.disabled = true;
+        button.textContent = 'Collecting links...';
+        let urls = [];
+        try {
+            urls = await collectAll();
+        } catch (e) {
+            if (typeof GM_log === 'function') GM_log('collect failed: ' + e);
+        }
+        if (!urls.length) {
+            button.textContent = NOT_FOUND_MESSAGE;
+            button.disabled = false;
+            resetLater(button, 15000);
+            return;
+        }
+        const text = urls.join('\n');
+        const copied = await copyText(text);
+        if (copied) {
+            button.textContent = `${urls.length} URL(s) copied to clipboard`;
+        } else {
+            showTextarea(text);
+            button.textContent = `${urls.length} URL(s) found - copy them from the box (clipboard blocked)`;
+        }
+        resetLater(button, 5000);
+    }
+
+    function addButton() {
+        if (!document.body || document.querySelector('button.' + BUTTON_CLASS)) return;
+        const button = document.createElement('button');
+        button.classList.add('dig-Button', 'dig-Button--primary', 'dig-Button--standard', BUTTON_CLASS);
+        button.textContent = 'Copy all URLs';
+        button.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:9999;max-width:420px;';
+        button.addEventListener('click', () => onClick(button));
+        document.body.appendChild(button);
+    }
+
+    const api = { getImageLinks, toRawUrl, LINK_SELECTORS, NOT_FOUND_MESSAGE };
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = api;
+        return;
+    }
+
+    // Only the top frame gets a button (the @match covers every dropbox.com iframe too).
+    if (window.top !== window.self) return;
+
+    // Dropbox is a SPA: the body can be re-rendered after load, which drops the button.
+    // Re-add it whenever it goes missing.
+    addButton();
+    new MutationObserver(addButton).observe(document.documentElement, { childList: true, subtree: true });
+    setInterval(addButton, 3000);
 })();
