@@ -1,0 +1,6 @@
+{
+  "name": "dropbox-image-url-extractor",
+  "private": true,
+  "scripts": { "test": "node --test test/extractor.test.js" },
+  "devDependencies": { "jsdom": "^24.1.3" }
+}
